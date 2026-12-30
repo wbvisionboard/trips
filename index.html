@@ -25,7 +25,7 @@
 #empty h1{font-size:26px;margin:16px 0 6px}#empty p{color:var(--mut);margin:0 0 22px}
 .big{display:block;width:100%;border:0;border-radius:14px;background:var(--blue);color:light-dark(#fff,#0d1420);font:700 17px -apple-system,system-ui,sans-serif;padding:15px;margin:10px 0;cursor:pointer}
 .big.alt{background:var(--card);color:var(--blue);border:1.5px solid var(--blue)}
-.big:disabled{opacity:.4}
+.big:disabled{opacity:.4}.big[hidden]{display:none}
 #menu{position:fixed;inset:0;z-index:9;background:rgba(0,0,0,.35);display:flex;align-items:flex-end}
 #menu[hidden],#empty[hidden],#trip[hidden],#bar[hidden]{display:none}
 #sheet{width:100%;max-width:560px;margin:0 auto;background:var(--card);border-radius:18px 18px 0 0;padding:18px 18px calc(18px + env(safe-area-inset-bottom))}
@@ -49,6 +49,7 @@
   <div id="sheet">
     <h2 id="mh">Trip menu</h2>
     <p class="note" id="minfo"></p>
+    <button class="big alt" id="now" type="button" hidden>Check for a newer plan</button>
     <button class="big alt" id="sync" type="button">Send my changes to the live page</button>
     <button class="big alt" id="load2" type="button">Load a newer trip file</button>
     <button class="big alt" id="wrap" type="button">Wrap trip…</button>
@@ -80,11 +81,11 @@
     const on = !!T; $('#empty').hidden = on; $('#bar').hidden = !on; $('#trip').hidden = !on;
     if (!on) { if (url) URL.revokeObjectURL(url); url = ''; $('#trip').removeAttribute('src'); return; }
     $('#tname').textContent = T.m.name; document.title = T.m.name;
-    $('#minfo').textContent = 'Trip file built ' + (T.m.built || '?') + ' · loaded ' + new Date(T.at).toLocaleString();
+    $('#now').hidden = !T.m.feed; $('#minfo').textContent = 'Trip file built ' + (T.m.built || '?') + ' · loaded ' + new Date(T.at).toLocaleString();
     if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(new Blob([T.html], { type: 'text/html' }));
     $('#trip').src = url;
   }
-  get('current').then((t) => { T = t || null; show(); }).catch(() => show());
+  get('current').then((t) => { T = t || null; show(); check(); }).catch(() => show());
 
   /* links to other sites open outside the trip, so the trip stays open; page jumps and phone numbers work as usual */
   $('#trip').addEventListener('load', () => { let d; try { d = $('#trip').contentDocument; } catch (e) { return; } if (!d) return;
@@ -102,7 +103,47 @@
     const html = await f.text(), m = meta(html);
     if (!m) { say('That file isn’t a trip file. Pick the file whose name ends in _TripApp.html.'); return; }
     if (T && T.m.id !== m.id && !confirm('Another trip (' + T.m.name + ') is loaded. Replace it? Wrap it first if you want to keep its changes.')) { say(''); return; }
-    T = { m, html, at: Date.now() }; await set('current', T); $('#menu').hidden = true; say(''); show();
+    T = { m, html, at: Date.now() }; await set('current', T); ready = null; lastCheck = 0; $('#menu').hidden = true; say(''); show(); check();
+  };
+
+  /* ---- the trip updates itself ----
+     A trip file may name a feed: {"url","key"}. The feed is a locked (AES-GCM) copy of the trip; the key exists only in the trip file on this phone.
+     Checked when the app opens or comes back, with internet. The private essentials block and the key stay from the file on the phone. Hand changes live apart and stay. */
+  const b64 = (x) => Uint8Array.from(atob(x), (c) => c.charCodeAt(0)), ESS = /<!--ess-->[\s\S]*?<!--\/ess-->/;
+  let checking = false, ready = null, lastCheck = 0;
+  const busy = () => { if (!$('#menu').hidden) return true; let d; try { d = $('#trip').contentDocument; } catch (e) { return true; } if (!d) return false;
+    const a = d.activeElement; if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return true;
+    if (d.querySelector('.ar-ov,.ag-ov,.c1-ov,tr.c1-pan')) return true;
+    return [...d.querySelectorAll('button')].some((b) => /Done editing/.test(b.textContent)); };
+  async function put(n) {
+    let y = 0; try { y = $('#trip').contentWindow.scrollY; } catch (e) {}
+    await set('current', n); T = n; ready = null; show(); alertBar('✓ Updated to the newest plan');
+    $('#trip').addEventListener('load', () => { try { $('#trip').contentWindow.scrollTo(0, y); } catch (e) {} }, { once: true });
+  }
+  async function check(byHand) {
+    if (!T || !T.m.feed || !navigator.onLine || checking || (!byHand && Date.now() - lastCheck < 30000)) return 'skip';
+    checking = true; lastCheck = Date.now(); const t0 = T;
+    try {
+      if (!ready) {
+        const u = new URL(T.m.feed.url, location.href), j = await (await fetch(u + '?t=' + Date.now(), { cache: 'no-store' })).json();
+        if (j.v === T.v) return 'same';
+        const res = await fetch(new URL(j.file, u), { cache: 'no-store' }); if (!res.ok) throw 0;
+        const key = await crypto.subtle.importKey('raw', b64(T.m.feed.key), 'AES-GCM', false, ['decrypt']);
+        let html = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(j.iv) }, key, await res.arrayBuffer()));
+        const m = meta(html); if (!m || m.id !== T.m.id || T !== t0) throw 0;
+        const own = ESS.exec(T.html); if (own) html = html.replace(ESS, () => own[0]);
+        m.feed = T.m.feed; ready = { m, html, at: Date.now(), v: j.v };
+      }
+      if (!byHand && busy()) return 'later';
+      await put(ready); return 'new';
+    } catch (e) { return 'fail'; } finally { checking = false; }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+  addEventListener('online', () => check()); setInterval(() => { if (!document.hidden) check(); }, 60000);
+  $('#now').onclick = async () => {
+    if (!navigator.onLine) { say('No internet now. The app checks again when you are back online.'); return; }
+    say('Checking…'); const r = await check(true);
+    say({ new: 'Updated to the newest plan. Your changes are still here.', same: 'You already have the newest plan.', skip: 'Still checking. Try again in a moment.' }[r] || 'Could not check now. Your saved plan is unchanged.');
   };
 
   /* ---- menu ---- */
@@ -136,7 +177,7 @@
     if (!confirm('Empty the app? ' + T.m.name + ' and its changes leave this phone. Only do this after the finished trip is in Drive.')) return;
     const pre = ((T.m.keys || [])[0] || '').split('-')[0]; /* everything this trip saved */
     for (const k of Object.keys(localStorage)) if ((T.m.keys || []).includes(k) || (pre && k.startsWith(pre + '-'))) localStorage.removeItem(k);
-    await del('current'); T = null; $('#menu').hidden = true; show(); say('The app is empty and ready for the next trip.');
+    await del('current'); T = null; ready = null; $('#menu').hidden = true; show(); say('The app is empty and ready for the next trip.');
   };
 })();
 </script>
