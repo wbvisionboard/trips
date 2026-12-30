@@ -95,7 +95,7 @@
   const opens = async (f, ms, all) => { const end = Date.now() + ms; while (Date.now() < end) { if (isOpen(f) && (!all || f.contentDocument.readyState === 'complete')) return true; await wait(120); } return false; };
   const stuck = (t, btn) => { $('#stuck').hidden = !t; if (t) $('#stmsg').textContent = t; $('#again').hidden = !btn; };
   function head() { $('#tname').textContent = T.m.name; document.title = T.m.name; $('#now').hidden = !T.m.feed;
-    $('#minfo').textContent = 'Trip file built ' + (T.m.built || '?') + ' · loaded ' + new Date(T.at).toLocaleString() + ' · app version 3'; }
+    $('#minfo').textContent = 'Trip file built ' + (T.m.built || '?') + ' · loaded ' + new Date(T.at).toLocaleString() + ' · app version 4'; }
   /* open the saved plan. If it doesn't open, open the one from before; if that fails too, say so and offer a retry. Nothing is deleted. */
   async function show() {
     const on = !!T, me = ++turn; opened = false; $('#empty').hidden = on; $('#bar').hidden = !on; $('#trip').hidden = !on; stuck('');
@@ -106,7 +106,7 @@
     if (!ok && me === turn) { const p = await get('prev').catch(() => null);
       if (p && p.m.id === T.m.id && me === turn) { fill($('#trip'), p); ok = await opens($('#trip'), 15000); if (ok && me === turn) { T = p; head(); alertBar('Showing the plan from before'); } } }
     clearTimeout(slow); if (me !== turn) return false;
-    opened = ok; if (ok) stuck(''); else stuck('Your plan is saved on this phone, but it didn’t open. Tap Try again. If that doesn’t help, close the app and open it again.', true);
+    opened = ok; if (ok) { stuck(''); live(); askLive(); } else stuck('Your plan is saved on this phone, but it didn’t open. Tap Try again. If that doesn’t help, close the app and open it again.', true);
     return ok;
   }
   $('#again').onclick = () => { if (T) show().then((ok) => { if (ok) check(); }); else start(); };
@@ -121,7 +121,7 @@
   }
 
   /* links to other sites open outside the trip, so the trip stays open; page jumps and phone numbers work as usual */
-  const links = (f) => f.addEventListener('load', () => { let d; try { d = f.contentDocument; } catch (e) { return; } if (!d) return;
+  const links = (f) => f.addEventListener('load', () => { if (f.id === 'trip') setTimeout(() => { live(); askLive(); }, 0); let d; try { d = f.contentDocument; } catch (e) { return; } if (!d) return;
     d.addEventListener('click', (e) => { const a = e.target.closest && e.target.closest('a[href]'); if (!a || e.defaultPrevented || !/^https?:/.test(a.href)) return;
       e.preventDefault(); if (!navigator.onLine) { alertBar('This link needs internet.'); return; } window.open(a.href, '_blank', 'noopener'); }); });
   links($('#trip'));
@@ -144,7 +144,7 @@
      A trip file may name a feed: {"url","key"}. The feed is a locked (AES-GCM) copy of the trip; the key exists only in the trip file on this phone.
      Checked when the app opens or comes back, with internet. The private essentials block and the key stay from the file on the phone. Hand changes live apart and stay. */
   const b64 = (x) => Uint8Array.from(atob(x), (c) => c.charCodeAt(0)), ESS = /<!--ess-->[\s\S]*?<!--\/ess-->/;
-  let checking = false, ready = null, lastCheck = 0, nextTry = 0;
+  let checking = false, ready = null, lastCheck = 0, nextTry = 0, moved = false;
   const busy = () => { if (!$('#menu').hidden) return true; let d; try { d = $('#trip').contentDocument; } catch (e) { return true; } if (!d) return false;
     const a = d.activeElement; if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return true;
     if (d.querySelector('.ar-ov,.ag-ov,.c1-ov,tr.c1-pan')) return true;
@@ -161,41 +161,88 @@
     let y = 0; try { y = old.contentWindow.scrollY; } catch (e) {}
     turn++; T = n; ready = null; opened = true; stuck('');
     old.id = ''; f.id = 'trip'; f.className = ''; try { f.contentWindow.scrollTo(0, y); } catch (e) {}
-    if (old._u) URL.revokeObjectURL(old._u); old.remove(); head(); alertBar('✓ Updated to the newest plan'); return 'new';
+    if (old._u) URL.revokeObjectURL(old._u); old.remove(); head(); live(); alertBar('✓ Updated to the newest plan'); return 'new';
   }
   /* a download that gives up when nothing arrives for a while, so a weak signal can never hold anything up */
-  async function pull(u, quiet) {
+  async function pull(u, quiet, headers) {
     const c = new AbortController(); let t = setTimeout(() => c.abort(), quiet); const more = () => { clearTimeout(t); t = setTimeout(() => c.abort(), quiet); };
-    try { const res = await fetch(u, { cache: 'no-store', signal: c.signal }); if (!res.ok) throw 0; more();
+    try { const res = await fetch(u, { cache: 'no-store', signal: c.signal, headers: headers || {} }); if (!res.ok) throw 0; more();
       const rd = res.body.getReader(), parts = []; let n = 0;
       for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; more(); }
-      const out = new Uint8Array(n); let p = 0; for (const x of parts) { out.set(x, p); p += x.length; } return out;
+      const out = new Uint8Array(n); let p = 0; for (const x of parts) { out.set(x, p); p += x.length; } return { body: out, status: res.status, range: res.headers.get('content-range') };
     } finally { clearTimeout(t); }
+  }
+  /* the plan comes in pieces of 256 KB. Each piece is kept on the phone, so a cut or stuck download goes on where it stopped, even after the app was closed */
+  const STEP = 262144; let pct = 0;
+  const noParts = async () => { const ks = await tx('readonly', (st) => st.getAllKeys()); for (const k of ks) if (String(k).startsWith('part')) await del(k); };
+  async function pieces(u, id) {
+    let p = await get('part').catch(() => null); if (!p || p.id !== id) { await noParts(); p = { id, n: 0, size: 0 }; }
+    const out = []; for (let i = 0; i < p.n; i++) { const x = await get('part' + i); if (!x) { p.n = i; break; } out.push(x); }
+    pct = p.size ? Math.floor(100 * p.n * STEP / p.size) : 0;
+    while (!p.size || p.n * STEP < p.size) {
+      const a = p.n * STEP, r = await pull(u, 20000, { Range: 'bytes=' + a + '-' + (a + STEP - 1) });
+      if (r.status !== 206) { if (r.status === 200 && !a) return r.body; throw 0; } /* no pieces here: the whole file came */
+      const size = +(/\/(\d+)$/.exec(r.range || '') || [])[1]; if (!size || (p.size && size !== p.size) || r.body.length !== Math.min(STEP, size - a)) { await noParts(); throw 0; }
+      out.push(r.body); p = { id, n: p.n + 1, size }; const q = p, b = r.body;
+      await tx('readwrite', (st) => { st.put(b, 'part' + (q.n - 1)); return st.put(q, 'part'); }).catch(() => {});
+      pct = Math.min(99, Math.floor(100 * p.n * STEP / size)); moved = true; if (!$('#menu').hidden && /^(Checking|A newer plan)/.test($('#msg').textContent)) say('A newer plan is coming in: ' + pct + '%. Keep the app open.');
+    }
+    const all = new Uint8Array(p.size); let o = 0; for (const x of out) { all.set(x, o); o += x.length; } return all;
+  }
+  /* live times (a late train, flight, bus): a tiny locked file beside the plan, {at, tz, rows: {"d1r1": {t, p}}}. Only the time shown changes; the saved plan and your own changes are never touched. */
+  const LK = 'trips-live'; let L = null, living = false, lastLive = 0;
+  const known = () => { try { const x = JSON.parse(localStorage.getItem(LK) || 'null'); return x && T && x.id === T.m.id ? x : null; } catch (e) { return null; } };
+  const at = (iso, tz) => { const f = (o) => new Intl.DateTimeFormat('en-US', { timeZone: tz || undefined, ...o }), d = new Date(iso), day = (x) => f({ month: 'short', day: 'numeric' }).format(x);
+    return (day(d) === day(new Date()) ? '' : day(d) + ', ') + f({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d).replace(':', '∶'); };
+  function live() {
+    L = known(); if (!L || !L.rows) return; let d; try { d = $('#trip').contentDocument; } catch (e) { return; } if (!d || d.readyState !== 'complete') return;
+    let mine = {}; try { mine = JSON.parse(localStorage.getItem((T.m.keys || [])[0]) || '{}').e || {}; } catch (e) {}
+    for (const [k, v] of Object.entries(L.rows)) try {
+      const row = d.querySelector('tr[data-olk="' + CSS.escape(k) + '"]'), c = row && row.cells[0]; if (!c || c.isContentEditable || !/^\d{1,2}:\d{2}$/.test(v.t) || !/^\d{1,2}:\d{2}$/.test(v.p)) continue;
+      const own = mine['r:' + k]; if (own && own.t != null) continue; /* a time you set yourself stays */
+      if (c._plan == null) c._plan = c.textContent.replace(/\s*·\s*planned[\s\S]*$/, '').trim();
+      const b = c._plan, on = v.t === v.p, first = /\d{1,2}:\d{2}/, txt = (b.includes(v.p) ? b.replace(v.p, v.t) : b.replace(first, v.t)) + (on ? '' : ' · planned ' + v.p.replace(':', '∶') + ' · checked ' + at(L.at, L.tz));
+      if (c.textContent !== txt) c.textContent = txt;
+    } catch (e) {}
+  }
+  async function askLive() {
+    if (!T || !T.m.feed || !opened || !navigator.onLine || living || Date.now() - lastLive < 20000) return;
+    living = true; lastLive = Date.now(); const t0 = T;
+    try {
+      const u = new URL(T.m.feed.url.replace(/\.json$/, '.live.json'), location.href), j = JSON.parse(new TextDecoder().decode((await pull(u + '?t=' + Date.now(), 10000)).body));
+      const key = await crypto.subtle.importKey('raw', b64(T.m.feed.key), 'AES-GCM', false, ['decrypt']);
+      const x = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(j.iv) }, key, b64(j.d))));
+      const old = known(); if (T !== t0 || x.kind !== 'live' || x.id !== T.m.id || (old && old.at > x.at)) return;
+      localStorage.setItem(LK, JSON.stringify(x));
+    } catch (e) {} finally { living = false; live(); }
   }
   async function check(byHand) {
     if (!T || !T.m.feed || !navigator.onLine || checking || (!byHand && (!opened || Date.now() < nextTry || Date.now() - lastCheck < 30000))) return 'skip';
-    checking = true; lastCheck = Date.now(); const t0 = T;
+    checking = true; moved = false; lastCheck = Date.now(); const t0 = T;
     try {
       if (!ready) {
-        const u = new URL(T.m.feed.url, location.href), j = JSON.parse(new TextDecoder().decode(await pull(u + '?t=' + Date.now(), 10000)));
+        const u = new URL(T.m.feed.url, location.href), j = JSON.parse(new TextDecoder().decode((await pull(u + '?t=' + Date.now(), 10000)).body));
         if (j.v === T.v) return 'same'; if (j.v === bad && !byHand) return 'fail';
-        const bin = await pull(new URL(j.file, u), 20000);
+        const bin = await pieces(new URL(j.file, u), j.iv);
         const key = await crypto.subtle.importKey('raw', b64(T.m.feed.key), 'AES-GCM', false, ['decrypt']);
-        let html = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(j.iv) }, key, bin));
+        let html; try { html = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(j.iv) }, key, bin)); } finally { await noParts().catch(() => {}); }
         const m = meta(html); if (!m || m.id !== T.m.id || T !== t0) throw 0;
         const own = ESS.exec(T.html); if (own) html = html.replace(ESS, () => own[0]);
         m.feed = T.m.feed; ready = { m, html, at: Date.now(), v: j.v };
       }
       if (!byHand && busy()) return 'later';
       return await put(ready, byHand);
-    } catch (e) { nextTry = Date.now() + 180000; return 'fail'; } finally { checking = false; }
+    } catch (e) { nextTry = Date.now() + (moved ? 5000 : 60000); return 'fail'; } finally { checking = false; }
   }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
-  addEventListener('online', () => check()); setInterval(() => { if (!document.hidden) check(); }, 60000);
+  const both = () => { live(); askLive(); check(); };
+  document.addEventListener('visibilitychange', () => { if (document.hidden) return; if (newer && opened && !checking && !busy()) { location.reload(); return; } both(); });
+  addEventListener('online', both); setInterval(() => { if (!document.hidden) both(); }, 60000);
+  /* a newer app came in behind this one: use it the next time you come back to the app */
+  let newer = false; if ('serviceWorker' in navigator && navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => { newer = true; });
   $('#now').onclick = async () => {
     if (!navigator.onLine) { say('No internet now. The app checks again when you are back online.'); return; }
     say('Checking…'); const r = await check(true);
-    say({ new: 'Updated to the newest plan. Your changes are still here.', same: 'You already have the newest plan.', skip: 'Still checking. Try again in a moment.' }[r] || 'Could not check now. Your saved plan is unchanged.');
+    say({ new: 'Updated to the newest plan. Your changes are still here.', same: 'You already have the newest plan.', skip: pct ? 'A newer plan is coming in: ' + pct + '%. Keep the app open.' : 'Still checking. Try again in a moment.' }[r] || 'Could not check now. Your saved plan is unchanged.');
   };
 
   /* ---- menu ---- */
@@ -229,7 +276,7 @@
     if (!confirm('Empty the app? ' + T.m.name + ' and its changes leave this phone. Only do this after the finished trip is in Drive.')) return;
     const pre = ((T.m.keys || [])[0] || '').split('-')[0]; /* everything this trip saved */
     for (const k of Object.keys(localStorage)) if ((T.m.keys || []).includes(k) || (pre && k.startsWith(pre + '-'))) localStorage.removeItem(k);
-    await del('current'); await del('prev'); T = null; ready = null; $('#menu').hidden = true; show(); say('The app is empty and ready for the next trip.');
+    await del('current'); await del('prev'); await noParts().catch(() => {}); localStorage.removeItem(LK); T = null; ready = null; $('#menu').hidden = true; show(); say('The app is empty and ready for the next trip.');
   };
   start();
 })();
